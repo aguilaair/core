@@ -104,6 +104,7 @@ from homeassistant.helpers import (
     entity_registry as er,
     issue_registry as ir,
 )
+from homeassistant.helpers.service import async_get_all_descriptions
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 from homeassistant.setup import async_setup_component
 
@@ -2074,6 +2075,223 @@ async def test_esphome_user_services_ignores_invalid_arg_types(
     await hass.async_block_till_done()
     assert hass.services.has_service(DOMAIN, "with_dash_simple_service")
     assert not hass.services.has_service(DOMAIN, "with_dash_bad_service")
+
+
+async def test_esphome_user_service_without_metadata(
+    hass: HomeAssistant,
+    mock_client: APIClient,
+    mock_esphome_device: MockESPHomeDeviceType,
+) -> None:
+    """Test an action of a device that sends no metadata."""
+    await mock_esphome_device(
+        mock_client=mock_client,
+        user_service=[
+            UserService(
+                name="my_action",
+                key=1,
+                args=[UserServiceArg(name="arg1", type=UserServiceArgType.INT)],
+            )
+        ],
+    )
+    await hass.async_block_till_done()
+
+    descriptions = await async_get_all_descriptions(hass)
+    description = descriptions[DOMAIN]["test_my_action"]
+    assert (
+        description["description"] == "Performs the action my_action of the node test"
+    )
+    assert description["fields"] == {
+        "arg1": {
+            "name": "arg1",
+            "required": True,
+            "description": None,
+            "example": "42",
+            "selector": {"number": {"mode": "box"}},
+        }
+    }
+
+    with pytest.raises(probatio.Invalid, match="required key not provided"):
+        await hass.services.async_call(DOMAIN, "test_my_action", {}, blocking=True)
+    mock_client.execute_service.assert_not_called()
+
+
+async def test_esphome_user_service_metadata(
+    hass: HomeAssistant,
+    mock_client: APIClient,
+    mock_esphome_device: MockESPHomeDeviceType,
+) -> None:
+    """Test the texts and defaults of the device are in the action's description."""
+    await mock_esphome_device(
+        mock_client=mock_client,
+        user_service=[
+            UserService(
+                name="play_buzzer",
+                key=1,
+                description="Play a melody on the buzzer",
+                args=[
+                    UserServiceArg(
+                        name="song",
+                        type=UserServiceArgType.STRING,
+                        description="Melody in RTTTL format",
+                        example="two_short:d=4,o=5,b=100:16e6,16e6",
+                    ),
+                    UserServiceArg(
+                        name="octave",
+                        type=UserServiceArgType.INT,
+                        optional=True,
+                        default_value="5",
+                    ),
+                    UserServiceArg(
+                        name="notes", type=UserServiceArgType.STRING, optional=True
+                    ),
+                ],
+            )
+        ],
+    )
+    await hass.async_block_till_done()
+
+    descriptions = await async_get_all_descriptions(hass)
+    description = descriptions[DOMAIN]["test_play_buzzer"]
+    assert description["description"] == "Play a melody on the buzzer"
+    assert description["fields"] == {
+        "song": {
+            "name": "song",
+            "required": True,
+            "description": "Melody in RTTTL format",
+            "example": "two_short:d=4,o=5,b=100:16e6,16e6",
+            "selector": {"text": None},
+        },
+        "octave": {
+            "name": "octave",
+            "required": False,
+            "default": 5,
+            "description": None,
+            "example": "42",
+            "selector": {"number": {"mode": "box"}},
+        },
+        "notes": {
+            "name": "notes",
+            "required": False,
+            "description": None,
+            "example": "Example text",
+            "selector": {"text": None},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("arg_type", "default_value", "expected"),
+    [
+        pytest.param(UserServiceArgType.BOOL, "true", True, id="bool"),
+        pytest.param(UserServiceArgType.BOOL, "false", False, id="bool_false"),
+        pytest.param(UserServiceArgType.BOOL, "", False, id="bool_no_default"),
+        pytest.param(UserServiceArgType.INT, "-5", -5, id="int"),
+        pytest.param(UserServiceArgType.INT, "", 0, id="int_no_default"),
+        pytest.param(UserServiceArgType.FLOAT, "1.5", 1.5, id="float"),
+        pytest.param(UserServiceArgType.FLOAT, "", 0.0, id="float_no_default"),
+        pytest.param(UserServiceArgType.STRING, "5", "5", id="string"),
+        pytest.param(UserServiceArgType.STRING, "", "", id="string_no_default"),
+        pytest.param(UserServiceArgType.INT_ARRAY, "", [], id="array_no_default"),
+    ],
+)
+async def test_esphome_user_service_optional_argument(
+    hass: HomeAssistant,
+    mock_client: APIClient,
+    mock_esphome_device: MockESPHomeDeviceType,
+    arg_type: UserServiceArgType,
+    default_value: str,
+    expected: bool | float | str | list[int],
+) -> None:
+    """Test an optional argument that is left out is sent with its default."""
+    service = UserService(
+        name="my_action",
+        key=1,
+        args=[
+            UserServiceArg(name="needed", type=UserServiceArgType.STRING),
+            UserServiceArg(
+                name="extra",
+                type=arg_type,
+                optional=True,
+                default_value=default_value,
+            ),
+        ],
+    )
+    await mock_esphome_device(mock_client=mock_client, user_service=[service])
+    await hass.async_block_till_done()
+
+    await hass.services.async_call(
+        DOMAIN, "test_my_action", {"needed": "a"}, blocking=True
+    )
+    mock_client.execute_service.assert_called_once_with(
+        service, {"needed": "a", "extra": expected}
+    )
+    # True == 1 and 1.0 == 1, so compare the types as well
+    sent = mock_client.execute_service.call_args.args[1]["extra"]
+    assert type(sent) is type(expected)
+
+
+async def test_esphome_user_service_optional_argument_given(
+    hass: HomeAssistant,
+    mock_client: APIClient,
+    mock_esphome_device: MockESPHomeDeviceType,
+) -> None:
+    """Test the value of the call wins over the default."""
+    service = UserService(
+        name="my_action",
+        key=1,
+        args=[
+            UserServiceArg(
+                name="octave",
+                type=UserServiceArgType.INT,
+                optional=True,
+                default_value="5",
+            )
+        ],
+    )
+    await mock_esphome_device(mock_client=mock_client, user_service=[service])
+    await hass.async_block_till_done()
+
+    await hass.services.async_call(
+        DOMAIN, "test_my_action", {"octave": 0}, blocking=True
+    )
+    mock_client.execute_service.assert_called_once_with(service, {"octave": 0})
+
+
+async def test_esphome_user_service_invalid_default(
+    hass: HomeAssistant,
+    mock_client: APIClient,
+    mock_esphome_device: MockESPHomeDeviceType,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test an optional argument with an invalid default stays required."""
+    await mock_esphome_device(
+        mock_client=mock_client,
+        user_service=[
+            UserService(
+                name="my_action",
+                key=1,
+                args=[
+                    UserServiceArg(
+                        name="octave",
+                        type=UserServiceArgType.INT,
+                        optional=True,
+                        default_value="high",
+                    )
+                ],
+            )
+        ],
+    )
+    await hass.async_block_till_done()
+
+    assert (
+        "Argument octave of action test_my_action stays required because its"
+        " default 'high' is invalid"
+    ) in caplog.text
+    descriptions = await async_get_all_descriptions(hass)
+    field = descriptions[DOMAIN]["test_my_action"]["fields"]["octave"]
+    assert field["required"] is True
+    with pytest.raises(probatio.Invalid, match="required key not provided"):
+        await hass.services.async_call(DOMAIN, "test_my_action", {}, blocking=True)
 
 
 async def test_esphome_user_service_fails(
