@@ -29,6 +29,7 @@ from aioesphomeapi import (
     SerialProxyIdentity,
     SupportsResponseType,
     UserService,
+    UserServiceArg,
     UserServiceArgType,
     VoiceAssistantFeature,
     ZWaveProxyRequest,
@@ -1558,6 +1559,8 @@ class ServiceMetadata(NamedTuple):
     validator: Any
     example: str
     selector: dict[str, Any]
+    # Sent for an optional argument without a default that was left out
+    empty_value: bool | float | str | list[Any]
     description: str | None = None
 
 
@@ -1566,45 +1569,53 @@ ARG_TYPE_METADATA = {
         validator=cv.boolean,
         example="False",
         selector={"boolean": None},
+        empty_value=False,
     ),
     UserServiceArgType.INT: ServiceMetadata(
         validator=probatio.Coerce(int),
         example="42",
         selector={"number": {CONF_MODE: "box"}},
+        empty_value=0,
     ),
     UserServiceArgType.FLOAT: ServiceMetadata(
         validator=probatio.Coerce(float),
         example="12.3",
         selector={"number": {CONF_MODE: "box", "step": 1e-3}},
+        empty_value=0.0,
     ),
     UserServiceArgType.STRING: ServiceMetadata(
         validator=cv.string,
         example="Example text",
         selector={"text": None},
+        empty_value="",
     ),
     UserServiceArgType.BOOL_ARRAY: ServiceMetadata(
         validator=[cv.boolean],
         description="A list of boolean values.",
         example="[True, False]",
         selector={"object": {}},
+        empty_value=[],
     ),
     UserServiceArgType.INT_ARRAY: ServiceMetadata(
         validator=[probatio.Coerce(int)],
         description="A list of integer values.",
         example="[42, 34]",
         selector={"object": {}},
+        empty_value=[],
     ),
     UserServiceArgType.FLOAT_ARRAY: ServiceMetadata(
         validator=[probatio.Coerce(float)],
         description="A list of floating point numbers.",
         example="[ 12.3, 34.5 ]",
         selector={"object": {}},
+        empty_value=[],
     ),
     UserServiceArgType.STRING_ARRAY: ServiceMetadata(
         validator=[cv.string],
         description="A list of strings.",
         example="['Example text', 'Another example']",
         selector={"object": {}},
+        empty_value=[],
     ),
 }
 
@@ -1723,6 +1734,13 @@ _RESPONSE_TYPE_MAPPER = EsphomeEnumMapper[SupportsResponseType, SupportsResponse
 )
 
 
+def _optional_arg_default(arg: UserServiceArg, metadata: ServiceMetadata) -> Any:
+    """Return the value to send when an optional argument is left out."""
+    if not arg.default_value:
+        return metadata.empty_value
+    return probatio.Schema(metadata.validator)(arg.default_value)
+
+
 @callback
 def _async_register_service(
     hass: HomeAssistant,
@@ -1732,8 +1750,8 @@ def _async_register_service(
 ) -> None:
     """Register a service on a node."""
     service_name = build_service_name(device_info, service)
-    schema = {}
-    fields = {}
+    schema: dict[probatio.Marker, Any] = {}
+    fields: dict[str, dict[str, Any]] = {}
 
     for arg in service.args:
         if arg.type not in ARG_TYPE_METADATA:
@@ -1745,14 +1763,32 @@ def _async_register_service(
             )
             return
         metadata = ARG_TYPE_METADATA[arg.type]
-        schema[probatio.Required(arg.name)] = metadata.validator
         fields[arg.name] = {
             "name": arg.name,
             "required": True,
-            "description": metadata.description,
-            "example": metadata.example,
+            "description": arg.description or metadata.description,
+            "example": arg.example or metadata.example,
             "selector": metadata.selector,
         }
+        marker: probatio.Marker = probatio.Required(arg.name)
+        if arg.optional:
+            try:
+                default = _optional_arg_default(arg, metadata)
+            except probatio.Invalid:
+                _LOGGER.warning(
+                    "Argument %s of action %s stays required because its default %r"
+                    " is invalid",
+                    arg.name,
+                    service_name,
+                    arg.default_value,
+                )
+            else:
+                # The device needs every argument, so the schema adds the missing ones
+                marker = probatio.Optional(arg.name, default=default)
+                fields[arg.name]["required"] = False
+                if arg.default_value:
+                    fields[arg.name]["default"] = default
+        schema[marker] = metadata.validator
 
     # Get the supports_response from the service, defaulting to NONE
     esphome_supports_response = service.supports_response or SupportsResponseType.NONE
@@ -1777,9 +1813,8 @@ def _async_register_service(
         DOMAIN,
         service_name,
         {
-            "description": (
-                f"Performs the action {service.name} of the node {device_info.name}"
-            ),
+            "description": service.description
+            or f"Performs the action {service.name} of the node {device_info.name}",
             "fields": fields,
         },
     )
